@@ -1,0 +1,53 @@
+[project]
+name = "thstt"
+version = "0.1.0"
+description = "Extensible Wyoming protocol server for ASR backends"
+readme = "README.md"
+authors = [
+    { name = "Zen3515", email = "7106408+Zen3515@users.noreply.github.com" }
+]
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "nemo-toolkit[asr]==2.4.0",
+    "torch==2.8.0",
+    "wyoming>=1.8,<2",
+]
+
+[project.scripts]
+thstt = "thstt.__main__:run"
+
+[project.optional-dependencies]
+zeroconf = ["wyoming[zeroconf]>=1.8,<2"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.9",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+markers = [
+    "integration: requires a downloaded Typhoon model",
+    "slow: takes substantially longer than the unit test suite",
+]
+
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+
+[build-system]
+requires = ["uv_build>=0.9.26,<0.10.0"]
+build-backend = "uv_build"

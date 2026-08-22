@@ -1,0 +1,8 @@
+services:
+  thstt:
+    image: ${THSTT_GPU_IMAGE:-ghcr.io/zen3515/thstt:latest-gpu}
+    gpus: all
+    environment:
+      THSTT_DEVICE: cuda
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility

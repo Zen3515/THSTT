@@ -1,0 +1,31 @@
+name: thstt
+
+services:
+  thstt:
+    image: ${THSTT_CPU_IMAGE:-ghcr.io/zen3515/thstt:latest}
+    container_name: thstt
+    restart: unless-stopped
+    stop_grace_period: 45s
+    # mDNS must originate on the LAN for Home Assistant discovery.
+    network_mode: host
+    read_only: true
+    mem_limit: 3g
+    pids_limit: 512
+    volumes:
+      - thstt-data:/data
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=1g
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      THSTT_BACKEND: typhoon
+      THSTT_DEVICE: cpu
+      THSTT_MODEL_CACHE_DIR: /data
+      THSTT_ZEROCONF: "true"
+      THSTT_LOG_JSON: "true"
+      THSTT_METRICS_URI: tcp://127.0.0.1:9108
+
+volumes:
+  thstt-data:
