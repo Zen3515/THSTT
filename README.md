@@ -180,7 +180,7 @@ docker compose up -d
 
 The image includes the Zeroconf dependency. In Home Assistant, THSTT appears
 under discovered **Wyoming Protocol** integrations; select **Configure**, then
-choose the discovered Typhoon ASR service in **Settings → Voice assistants**.
+choose the discovered THSTT service in **Settings → Voice assistants**.
 The standard Compose deployment is for Linux Docker hosts: it has no Docker
 port mappings because THSTT binds directly to host TCP port `10300`, while
 metrics remain local to the host at `127.0.0.1:9108`.
@@ -195,7 +195,7 @@ blocked, or you do not use the discovery overlay:
    and select **Wyoming Protocol**.
 3. Enter the THSTT host/IP address and port `10300`, then finish setup.
 4. In **Settings → Voice assistants**, create or edit an assistant and select
-   the discovered Typhoon ASR service for speech-to-text.
+   the discovered THSTT service for speech-to-text.
 
 THSTT truthfully advertises one installed Thai (`th`) model. Requests for an
 unsupported language or model receive a standard Wyoming error rather than a

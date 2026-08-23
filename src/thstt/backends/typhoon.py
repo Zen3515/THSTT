@@ -33,8 +33,10 @@ class TyphoonQueueTimeoutError(BackendQueueTimeoutError, TyphoonModelError):
 
 _METADATA = BackendMetadata(
     backend_id="typhoon",
-    program_name="typhoon-asr",
-    program_description="Thai speech recognition with Typhoon ASR Real-Time",
+    program_name="THSTT",
+    program_description=(
+        "THSTT Thai speech recognition powered by Typhoon ASR Real-Time"
+    ),
     attribution_name="SCB 10X",
     attribution_url="https://github.com/scb-10x/typhoon-asr",
     model_attribution_url="https://huggingface.co/scb10x/typhoon-asr-realtime",
