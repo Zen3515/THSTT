@@ -6,8 +6,7 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -39,99 +38,85 @@ jobs:
         shell: bash
         run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "${GITHUB_OUTPUT}"
 
-  publish-cpu:
-    name: Publish CPU image
+  quality:
     needs: prepare
+    uses: ./.github/workflows/ci.yml
+    with:
+      quality_only: true
+
+  cpu-amd64:
+    needs: [prepare, quality]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/image.yml
+    with:
+      arch: amd64
+      variant: cpu
+      image: ${{ needs.prepare.outputs.image }}
+
+  cpu-arm64:
+    needs: [prepare, quality]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/image.yml
+    with:
+      arch: arm64
+      variant: cpu
+      image: ${{ needs.prepare.outputs.image }}
+
+  cu128-amd64:
+    needs: [prepare, quality]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/image.yml
+    with:
+      arch: amd64
+      variant: cu128
+      image: ${{ needs.prepare.outputs.image }}
+
+  publish:
+    needs: [prepare, cpu-amd64, cpu-arm64, cu128-amd64]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ needs.prepare.outputs.image }}
-          tags: |
-            type=raw,value=${{ needs.prepare.outputs.tag }}
-            type=raw,value=${{ needs.prepare.outputs.tag }}-cpu
-            type=raw,value=latest
-            type=raw,value=latest-cpu
-
-      - name: Build and push CPU image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile
-          build-args: TORCH_VARIANT=cpu
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=cpu
-          cache-to: type=gha,scope=cpu,mode=max
-          provenance: false
-          sbom: false
-
-  publish-gpu:
-    name: Publish CUDA image
-    needs: prepare
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ needs.prepare.outputs.image }}
-          tags: |
-            type=raw,value=${{ needs.prepare.outputs.tag }}-gpu
-            type=raw,value=latest-gpu
-
-      - name: Build and push CUDA 12.8 image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile
-          build-args: TORCH_VARIANT=cu128
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=gpu
-          cache-to: type=gha,scope=gpu,mode=max
-          provenance: false
-          sbom: false
+      - name: Publish checked CPU and CUDA images
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CPU_AMD64: ${{ needs.cpu-amd64.outputs.digest }}
+          CPU_ARM64: ${{ needs.cpu-arm64.outputs.digest }}
+          CUDA: ${{ needs.cu128-amd64.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for digest in "$CPU_AMD64" "$CPU_ARM64" "$CUDA"; do
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+          done
+          docker buildx imagetools create \
+            -t "$IMAGE:$TAG" -t "$IMAGE:$TAG-cpu" \
+            -t "$IMAGE:latest" -t "$IMAGE:latest-cpu" \
+            "$IMAGE@$CPU_AMD64" "$IMAGE@$CPU_ARM64"
+          docker buildx imagetools create --prefer-index=false \
+            -t "$IMAGE:$TAG-gpu" -t "$IMAGE:latest-gpu" "$IMAGE@$CUDA"
 
   release:
-    needs: [prepare, publish-cpu, publish-gpu]
+    needs: [prepare, publish]
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       - name: Create GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: ${{ needs.prepare.outputs.tag }}

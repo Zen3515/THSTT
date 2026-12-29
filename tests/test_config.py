@@ -189,6 +189,20 @@ def test_cli_can_disable_environment_based_optional_services():
     assert settings.metrics_uri is None
 
 
+@pytest.mark.parametrize(
+    ("bind", "target"),
+    [("0.0.0.0", "127.0.0.1"), ("[::]", "::1"), ("127.0.0.2", "127.0.0.2")],
+)
+def test_healthcheck_follows_tcp_listener_unless_overridden(bind, target):
+    env = {"THSTT_URI": f"tcp://{bind}:12030"}
+    probe = parse_healthcheck_settings([], environ=env)
+    assert (probe.host, probe.port) == (target, 12030)
+
+    env["THSTT_HEALTHCHECK_HOST"] = "probe.local"
+    probe = parse_healthcheck_settings(["--port", "12345"], environ=env)
+    assert (probe.host, probe.port) == ("probe.local", 12345)
+
+
 def test_healthcheck_settings_use_the_same_cli_environment_default_precedence():
     defaults = parse_healthcheck_settings([], environ={})
     assert defaults.host == DEFAULT_HEALTHCHECK_HOST

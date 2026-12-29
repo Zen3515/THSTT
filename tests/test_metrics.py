@@ -65,7 +65,10 @@ async def test_metrics_endpoint_serves_prometheus_text():
         port = server.sockets[0].getsockname()[1]
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         try:
-            writer.write(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            writer.write(b"GET /met")
+            await writer.drain()
+            await asyncio.sleep(0.02)
+            writer.write(b"rics HTTP/1.1\r\nHost: localhost\r\n\r\n")
             await writer.drain()
             response = await reader.read()
         finally:

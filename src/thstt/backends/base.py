@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 
 class BackendError(RuntimeError):
@@ -43,6 +43,14 @@ class BackendMetadata:
     requires_external_vad: bool = True
     prefers_auto_gain_enabled: bool = False
     prefers_noise_reduction_enabled: bool = False
+
+
+@runtime_checkable
+class PcmBackend(Protocol):
+    """Optional fast path for backends that can consume normalized PCM."""
+
+    async def transcribe_pcm_timed(self, pcm: bytearray) -> TranscriptionResult:
+        """Transcribe signed 16-bit little-endian mono audio at 16 kHz."""
 
 
 class AsrBackend(Protocol):

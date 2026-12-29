@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
+from urllib.parse import urlparse
 
 from . import __version__
 from .backends import available_backends, default_model_for_backend
@@ -239,9 +240,7 @@ def parse_settings(
 
     backend = _resolve(parser, args, env, "backend", "THSTT_BACKEND", DEFAULT_BACKEND)
     if backend not in available_backends():
-        parser.error(
-            f"THSTT_BACKEND must be one of: {', '.join(available_backends())}"
-        )
+        parser.error(f"THSTT_BACKEND must be one of: {', '.join(available_backends())}")
 
     model = _resolve(
         parser,
@@ -255,9 +254,7 @@ def parse_settings(
     if device not in {"auto", "cpu", "cuda"}:
         parser.error("THSTT_DEVICE must be one of: auto, cpu, cuda")
 
-    metrics_uri = _resolve(
-        parser, args, env, "metrics_uri", "THSTT_METRICS_URI", None
-    )
+    metrics_uri = _resolve(parser, args, env, "metrics_uri", "THSTT_METRICS_URI", None)
     if metrics_uri is not None:
         _validate_metrics_uri(parser, metrics_uri)
 
@@ -404,6 +401,20 @@ def parse_healthcheck_settings(
     parser.add_argument("--timeout", type=_positive_float, default=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     env = os.environ if environ is None else environ
+    host = DEFAULT_HEALTHCHECK_HOST
+    port = DEFAULT_HEALTHCHECK_PORT
+    # Docker invokes the probe as a separate process with the server's
+    # environment. A wildcard bind address needs a local connect address.
+    try:
+        listener = urlparse(env.get("THSTT_URI", DEFAULT_URI))
+        if listener.scheme == "tcp" and listener.hostname and listener.port:
+            host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(
+                listener.hostname, listener.hostname
+            )
+            port = listener.port
+    except ValueError as err:
+        parser.error(f"Invalid THSTT_URI: {err}")
+
     return HealthcheckSettings(
         host=_resolve(
             parser,
@@ -411,7 +422,7 @@ def parse_healthcheck_settings(
             env,
             "host",
             "THSTT_HEALTHCHECK_HOST",
-            DEFAULT_HEALTHCHECK_HOST,
+            host,
         ),
         port=_resolve(
             parser,
@@ -419,7 +430,7 @@ def parse_healthcheck_settings(
             env,
             "port",
             "THSTT_HEALTHCHECK_PORT",
-            DEFAULT_HEALTHCHECK_PORT,
+            port,
             _positive_integer,
         ),
         timeout=_resolve(

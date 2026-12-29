@@ -2,8 +2,14 @@ name: CI
 
 on:
   push:
+    branches: ["**"]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      quality_only:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -11,14 +17,35 @@ permissions:
 jobs:
   quality:
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: "0.9.26"
       - run: uv lock --check
       - run: uv sync --locked --all-groups
       - run: uv run --locked ruff check .
       - run: uv run --locked pytest -p no:cacheprovider
       - run: uv build
+
+  images:
+    # Tag releases call the same image workflow with registry permissions.
+    if: ${{ !inputs.quality_only }}
+    needs: quality
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, variant: cpu}
+          - {arch: arm64, variant: cpu}
+          - {arch: amd64, variant: cu128}
+    uses: ./.github/workflows/image.yml
+    with:
+      arch: ${{ matrix.arch }}
+      variant: ${{ matrix.variant }}

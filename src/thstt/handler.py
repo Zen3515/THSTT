@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import audioop
 import logging
 import tempfile
 import time
@@ -22,6 +23,7 @@ from .backends.base import (
     BackendError,
     BackendOverloadedError,
     BackendQueueTimeoutError,
+    PcmBackend,
     TranscriptionResult,
 )
 from .config import RequestLimits
@@ -78,14 +80,23 @@ class AsrEventHandler(AsyncEventHandler):
         self._converter = AudioChunkConverter(
             rate=_TARGET_RATE, width=_TARGET_WIDTH, channels=_TARGET_CHANNELS
         )
-        self._temporary_directory: tempfile.TemporaryDirectory[str] | None = None
-        self._wav_path: Path | None = None
-        self._wav_file: wave.Wave_write | None = None
-        self._got_audio = False
-        self._audio_samples = 0
+        self._language: str | None = None
+        self._format: tuple[int, int, int] | None = None
+        self._partial_frame = b""
+        self._pcm = bytearray()
         self._raw_audio_bytes = 0
         self._request_id: str | None = None
         self._request_started_at: float | None = None
+
+    async def write_event(self, event: Event) -> None:
+        """Keep a peer that stops reading from retaining a connection slot."""
+        try:
+            await asyncio.wait_for(
+                super().write_event(event), timeout=self._limits.connection_idle_seconds
+            )
+        except asyncio.TimeoutError as err:
+            self.writer.transport.abort()
+            raise ConnectionError("Wyoming client stopped reading") from err
 
     async def run(self) -> None:
         """Run a standard Wyoming event loop with bounded frame/idle handling."""
@@ -119,14 +130,14 @@ class AsrEventHandler(AsyncEventHandler):
                         ),
                         timeout=self._limits.connection_idle_seconds,
                     )
-                except TimeoutError:
-                    await self._write_terminal_error(
+                except asyncio.TimeoutError:
+                    await self._fail(
                         "Timed out waiting for the next Wyoming event", "stt-timeout"
                     )
                     break
                 except WyomingProtocolError as err:
                     _LOGGER.warning("Rejected Wyoming protocol frame: %s", err)
-                    await self._write_terminal_error(
+                    await self._fail(
                         "Malformed or oversized Wyoming event", "stt-invalid-event"
                     )
                     break
@@ -138,9 +149,14 @@ class AsrEventHandler(AsyncEventHandler):
                     if not await self.handle_event(event):
                         break
                 except (KeyError, TypeError, ValueError):
-                    _LOGGER.warning("Rejected malformed Wyoming event", exc_info=True)
+                    _LOGGER.warning("Rejected malformed Wyoming event")
                     await self._fail("Malformed Wyoming event", "stt-invalid-event")
                     break
+        except ConnectionError:
+            _LOGGER.debug("Wyoming client disconnected")
+        except asyncio.CancelledError:
+            self.writer.transport.abort()
+            raise
         finally:
             await self.disconnect()
             self.writer.close()
@@ -159,16 +175,18 @@ class AsrEventHandler(AsyncEventHandler):
             return await self._handle_transcribe(Transcribe.from_event(event))
 
         if AudioStart.is_type(event.type):
-            if self._wav_file is not None or self._temporary_directory is not None:
+            if self._format is not None:
                 return await self._fail(
                     "Received audio-start while an utterance is already active",
                     "stt-invalid-event-order",
                 )
             audio_start = AudioStart.from_event(event)
-            self._validate_audio_format(
-                audio_start.rate, audio_start.width, audio_start.channels
-            )
-            self._begin_utterance()
+            try:
+                self._begin_utterance(
+                    audio_start.rate, audio_start.width, audio_start.channels
+                )
+            except ValueError:
+                return await self._fail("Invalid audio format", "stt-invalid-audio")
             return True
 
         if AudioChunk.is_type(event.type):
@@ -186,9 +204,17 @@ class AsrEventHandler(AsyncEventHandler):
         self._reset()
 
     async def _handle_transcribe(self, transcribe: Transcribe) -> bool:
-        if self._temporary_directory is not None:
+        if self._format is not None:
             return await self._fail(
                 "Received transcribe after audio started", "stt-invalid-event-order"
+            )
+
+        if any(
+            value is not None and not isinstance(value, str)
+            for value in (transcribe.name, transcribe.language)
+        ):
+            return await self._fail(
+                "Malformed transcription options", "stt-invalid-event"
             )
 
         if transcribe.name and transcribe.name != self._backend.model_id:
@@ -196,7 +222,8 @@ class AsrEventHandler(AsyncEventHandler):
                 f"Unknown ASR model: {transcribe.name}", "stt-model-not-found"
             )
 
-        if self._backend.normalize_language(transcribe.language) is None:
+        self._language = self._backend.normalize_language(transcribe.language)
+        if self._language is None:
             return await self._fail(
                 "The selected ASR backend does not support that language",
                 "stt-language-not-supported",
@@ -205,62 +232,89 @@ class AsrEventHandler(AsyncEventHandler):
         return True
 
     async def _handle_audio_chunk(self, chunk: AudioChunk) -> bool:
-        if self._temporary_directory is None:
-            # Some Wyoming clients omit audio-start. Accept their PCM chunks as
-            # the faster-whisper server does, while still producing a valid WAV.
-            self._begin_utterance()
-
         try:
-            self._validate_audio_format(chunk.rate, chunk.width, chunk.channels)
-            if self._raw_audio_bytes + len(chunk.audio) > self._limits.max_audio_bytes:
+            fmt = (chunk.rate, chunk.width, chunk.channels)
+            if self._format is None:
+                # Some Wyoming clients start directly with a PCM chunk.
+                self._begin_utterance(*fmt)
+            elif fmt != self._format or not all(type(v) is int for v in fmt):
+                return await self._fail(
+                    "Audio format changed during an utterance", "stt-invalid-audio"
+                )
+
+            self._raw_audio_bytes += len(chunk.audio)
+            if self._raw_audio_bytes > self._limits.max_audio_bytes:
                 return await self._fail(
                     "Incoming audio exceeds the configured byte limit",
                     "stt-audio-too-large",
                 )
 
-            converted = self._converter.convert(chunk)
-            converted_samples = len(converted.audio) // _TARGET_WIDTH
+            # A transport packet may end halfway through an interleaved frame.
+            frame_bytes = chunk.width * chunk.channels
+            frames = self._raw_audio_bytes // frame_bytes
             max_samples = int(self._limits.max_audio_seconds * _TARGET_RATE)
-            if self._audio_samples + converted_samples > max_samples:
+            # ratecv outputs sample zero, then interpolates up to the final
+            # input sample. Bound the expansion before allocating any output.
+            if frames and (frames - 1) * _TARGET_RATE >= max_samples * chunk.rate:
                 return await self._fail(
                     "Incoming audio exceeds the configured duration limit",
                     "stt-audio-too-long",
                 )
 
-            assert self._wav_file is not None
-            self._wav_file.writeframes(converted.audio)
-        except (ValueError, wave.Error, OSError):
-            _LOGGER.exception("Unable to convert incoming Wyoming audio")
-            return await self._fail(
-                "Incoming audio was invalid", "stt-invalid-audio"
-            )
+            audio = self._partial_frame + chunk.audio
+            complete = len(audio) - len(audio) % frame_bytes
+            self._partial_frame = audio[complete:]
+            if not complete:
+                return True
+            audio = audio[:complete]
+            if chunk.channels == 2:
+                # Wyoming's default converter adds both channels at full
+                # gain, clipping common dual-mono microphone recordings.
+                audio = audioop.tomono(audio, chunk.width, 0.5, 0.5)
+            if chunk.rate != _TARGET_RATE or chunk.width != _TARGET_WIDTH:
+                audio = self._converter.convert(
+                    AudioChunk(
+                        rate=chunk.rate, width=chunk.width, channels=1, audio=audio
+                    )
+                ).audio
+            self._pcm.extend(audio)
+        except (ValueError, audioop.error):
+            return await self._fail("Incoming audio was invalid", "stt-invalid-audio")
 
-        self._raw_audio_bytes += len(chunk.audio)
-        self._got_audio = self._got_audio or bool(converted.audio)
-        self._audio_samples += converted_samples
         return True
 
     async def _handle_audio_stop(self) -> bool:
         started_at = time.monotonic()
         try:
-            if not self._got_audio:
-                await self.write_event(Transcript(text="").event())
-                return False
-
-            self._close_wav()
-            assert self._wav_path is not None
-            transcription = await self._transcribe(self._wav_path)
-            await self.write_event(Transcript(text=transcription.text).event())
-            audio_seconds = self._audio_samples / _TARGET_RATE
+            if self._format is None:
+                self._begin_utterance(_TARGET_RATE, _TARGET_WIDTH, _TARGET_CHANNELS)
+            if self._partial_frame:
+                return await self._fail(
+                    "Incomplete final PCM frame", "stt-invalid-audio", reset=False
+                )
+            # Skip only exact digital silence. Quiet speech and pauses inside
+            # an utterance must still reach the model, without a second VAD.
+            if self._pcm.count(0) == len(self._pcm):
+                transcription = TranscriptionResult("", 0.0, 0.0)
+            else:
+                transcription = await self._transcribe()
+            await self.write_event(
+                Transcript(text=transcription.text, language=self._language).event()
+            )
+            audio_seconds = self._audio_seconds
             request_started_at = self._request_started_at or started_at
-            total_seconds = time.monotonic() - request_started_at
+            finished_at = time.monotonic()
+            total_seconds = finished_at - request_started_at
+            response_seconds = finished_at - started_at
             _LOGGER.info(
                 "Completed ASR transcription in %.3fs "
-                "(audio=%.3fs, queue=%.3fs, inference=%.3fs, chars=%d)",
+                "(audio=%.3fs, queue=%.3fs, inference=%.3fs, "
+                "stop_to_transcript=%.3fs, chars=%d)",
                 total_seconds,
                 audio_seconds,
                 transcription.queue_seconds,
                 transcription.inference_seconds,
+                response_seconds,
                 len(transcription.text),
                 extra={
                     "structured": {
@@ -270,10 +324,9 @@ class AsrEventHandler(AsyncEventHandler):
                         "device": self._backend.resolved_device,
                         "audio_seconds": round(audio_seconds, 6),
                         "queue_seconds": round(transcription.queue_seconds, 6),
-                        "inference_seconds": round(
-                            transcription.inference_seconds, 6
-                        ),
+                        "inference_seconds": round(transcription.inference_seconds, 6),
                         "total_seconds": round(total_seconds, 6),
+                        "stop_to_transcript_seconds": round(response_seconds, 6),
                         "transcript_characters": len(transcription.text),
                     }
                 },
@@ -285,7 +338,6 @@ class AsrEventHandler(AsyncEventHandler):
                     inference_seconds=transcription.inference_seconds,
                     total_seconds=total_seconds,
                 )
-            _LOGGER.debug("ASR transcript: %s", transcription.text)
             return False
         except BackendOverloadedError:
             return await self._fail(
@@ -298,10 +350,18 @@ class AsrEventHandler(AsyncEventHandler):
                 reset=False,
             )
         except BackendError:
-            _LOGGER.exception("ASR backend failed while transcribing audio")
+            _LOGGER.error("ASR backend failed while transcribing audio")
             return await self._fail(
                 "ASR transcription failed", "stt-stream-failed", reset=False
             )
+        except asyncio.CancelledError:
+            if self._metrics is not None:
+                self._metrics.request_aborted()
+            raise
+        except ConnectionError:
+            if self._metrics is not None:
+                self._metrics.request_aborted()
+            return False
         except (OSError, wave.Error):
             _LOGGER.exception("Unable to finalize incoming Wyoming audio")
             return await self._fail(
@@ -312,41 +372,44 @@ class AsrEventHandler(AsyncEventHandler):
         finally:
             self._reset()
 
-    def _begin_utterance(self) -> None:
-        self._temporary_directory = tempfile.TemporaryDirectory(prefix="thstt-")
-        self._wav_path = Path(self._temporary_directory.name) / "speech.wav"
-        self._wav_file = wave.open(str(self._wav_path), "wb")
-        self._wav_file.setframerate(_TARGET_RATE)
-        self._wav_file.setsampwidth(_TARGET_WIDTH)
-        self._wav_file.setnchannels(_TARGET_CHANNELS)
-        self._got_audio = False
-        self._audio_samples = 0
-        self._raw_audio_bytes = 0
+    @property
+    def _audio_seconds(self) -> float:
+        return len(self._pcm) / (_TARGET_RATE * _TARGET_WIDTH)
+
+    def _begin_utterance(self, rate: int, width: int, channels: int) -> None:
+        self._validate_audio_format(rate, width, channels)
+        self._format = (rate, width, channels)
+        if self._language is None:
+            self._language = self._backend.normalize_language(None)
         self._request_id = uuid.uuid4().hex
         self._request_started_at = time.monotonic()
         if self._metrics is not None:
             self._metrics.request_started()
 
-    async def _transcribe(self, wav_path: Path) -> TranscriptionResult:
-        """Delegate inference through the stable backend contract."""
+    async def _transcribe(self) -> TranscriptionResult:
+        if isinstance(self._backend, PcmBackend):
+            return await self._backend.transcribe_pcm_timed(self._pcm)
 
-        return await self._backend.transcribe_timed(wav_path)
+        # File-based backends still receive the original normalized WAV contract.
+        with tempfile.TemporaryDirectory(prefix="thstt-") as directory:
+            path = Path(directory) / "speech.wav"
+            with wave.open(str(path), "wb") as wav:
+                wav.setframerate(_TARGET_RATE)
+                wav.setsampwidth(_TARGET_WIDTH)
+                wav.setnchannels(_TARGET_CHANNELS)
+                wav.writeframes(self._pcm)
+            return await self._backend.transcribe_timed(path)
 
     @staticmethod
     def _validate_audio_format(rate: int, width: int, channels: int) -> None:
         """Reject invalid/unbounded PCM format declarations before conversion."""
 
-        if not isinstance(rate, int) or not 1 <= rate <= 384_000:
+        if type(rate) is not int or not 1 <= rate <= 384_000:
             raise ValueError("Audio sample rate must be between 1 and 384000 Hz")
-        if not isinstance(width, int) or width not in {1, 2, 3, 4}:
+        if type(width) is not int or width not in {1, 2, 3, 4}:
             raise ValueError("Audio sample width must be 1, 2, 3, or 4 bytes")
-        if not isinstance(channels, int) or channels not in {1, 2}:
+        if type(channels) is not int or channels not in {1, 2}:
             raise ValueError("Audio channels must be mono or stereo")
-
-    def _close_wav(self) -> None:
-        if self._wav_file is not None:
-            self._wav_file.close()
-            self._wav_file = None
 
     async def _fail(self, text: str, code: str, *, reset: bool = True) -> bool:
         _LOGGER.warning(
@@ -357,7 +420,7 @@ class AsrEventHandler(AsyncEventHandler):
                     "event": "transcription_failed",
                     "request_id": self._request_id,
                     "error_code": code,
-                    "audio_seconds": round(self._audio_samples / _TARGET_RATE, 6),
+                    "audio_seconds": round(self._audio_seconds, 6),
                 }
             },
         )
@@ -379,16 +442,13 @@ class AsrEventHandler(AsyncEventHandler):
             pass
 
     def _reset(self) -> None:
-        self._close_wav()
-        if self._temporary_directory is not None:
-            self._temporary_directory.cleanup()
-            self._temporary_directory = None
-        self._wav_path = None
         self._converter = AudioChunkConverter(
             rate=_TARGET_RATE, width=_TARGET_WIDTH, channels=_TARGET_CHANNELS
         )
-        self._got_audio = False
-        self._audio_samples = 0
+        self._language = None
+        self._format = None
+        self._partial_frame = b""
+        self._pcm = bytearray()
         self._raw_audio_bytes = 0
         self._request_id = None
         self._request_started_at = None

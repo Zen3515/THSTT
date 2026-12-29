@@ -28,8 +28,10 @@ async def read_event_limited(
         header = await reader.readline()
         if not header:
             return None
+        if len(header) - 1 > max_event_bytes or not header.endswith(b"\n"):
+            raise WyomingProtocolError("Missing newline or oversized Wyoming header")
         event_dict = json.loads(header)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as err:
+    except (ValueError, RecursionError) as err:
         raise WyomingProtocolError("Malformed Wyoming event header") from err
 
     if not isinstance(event_dict, dict) or not isinstance(event_dict.get("type"), str):
@@ -53,7 +55,7 @@ async def read_event_limited(
         payload = await reader.readexactly(payload_length) if payload_length else None
     except asyncio.IncompleteReadError:
         return None
-    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+    except (ValueError, RecursionError) as err:
         raise WyomingProtocolError("Malformed Wyoming event data") from err
 
     return Event(type=event_dict["type"], data=data, payload=payload)

@@ -11,6 +11,7 @@ import asyncio
 import json
 from collections import Counter
 from collections.abc import Iterable
+from contextlib import suppress
 from typing import Any
 from urllib.parse import urlparse
 
@@ -150,8 +151,7 @@ class Metrics:
             )
         for code, count in sorted(self.request_failures.items()):
             lines.append(
-                "thstt_transcription_failures_total"
-                f"{{code={json.dumps(code)}}} {count}"
+                f"thstt_transcription_failures_total{{code={json.dumps(code)}}} {count}"
             )
 
         _render_histogram(lines, "thstt_request_duration_seconds", self.request_latency)
@@ -213,7 +213,8 @@ async def start_metrics_server(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         try:
-            request = await asyncio.wait_for(reader.read(4096), timeout=5)
+            # A single TCP read may only contain a prefix of the request.
+            request = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
             if request.startswith(b"GET /metrics "):
                 body = metrics.render(model).encode()
                 writer.write(
@@ -228,11 +229,17 @@ async def start_metrics_server(
                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n"
                     b"Connection: close\r\n\r\n"
                 )
-            await writer.drain()
-        except (ConnectionError, TimeoutError):
+            await asyncio.wait_for(writer.drain(), timeout=5)
+        except (
+            ConnectionError,
+            asyncio.TimeoutError,
+            asyncio.IncompleteReadError,
+            asyncio.LimitOverrunError,
+        ):
             pass
         finally:
             writer.close()
-            await writer.wait_closed()
+            with suppress(ConnectionError):
+                await writer.wait_closed()
 
-    return await asyncio.start_server(handle, host=host, port=port)
+    return await asyncio.start_server(handle, host=host, port=port, limit=4096)

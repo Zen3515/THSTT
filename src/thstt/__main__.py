@@ -117,23 +117,22 @@ async def _graceful_stop(
     listener = getattr(server, "_server", None)
     if listener is not None:
         listener.close()
-        await listener.wait_closed()
-
     if metrics_server is not None:
         metrics_server.close()
-        await metrics_server.wait_closed()
 
-    handlers = list(getattr(server, "_handlers", {}))
-    if not handlers:
-        return
+    async def drain() -> None:
+        # Python 3.12 waits for accepted connections too. Include both
+        # listeners in the same deadline as the Wyoming tasks.
+        for service in (listener, metrics_server):
+            if service is not None:
+                await service.wait_closed()
+        await asyncio.gather(*server._handlers, return_exceptions=True)
 
     try:
-        await asyncio.wait_for(
-            asyncio.gather(*handlers, return_exceptions=True), timeout=grace_seconds
-        )
-    except TimeoutError:
+        await asyncio.wait_for(drain(), timeout=grace_seconds)
+    except asyncio.TimeoutError:
         _LOGGER.warning("Shutdown grace period elapsed; cancelling active handlers")
-        await server.stop()
+        handlers = list(server._handlers)
         for handler in handlers:
             handler.cancel()
         await asyncio.gather(*handlers, return_exceptions=True)
@@ -153,9 +152,7 @@ async def _register_zeroconf(server: AsyncServer, name: str) -> None:
     # A wildcard listener is not a routable mDNS service address. Let Wyoming
     # select the host's LAN address in that common deployment configuration.
     advertise_host = None if server.host in {"0.0.0.0", "::"} else server.host
-    zeroconf = HomeAssistantZeroconf(
-        name=name, port=server.port, host=advertise_host
-    )
+    zeroconf = HomeAssistantZeroconf(name=name, port=server.port, host=advertise_host)
     await zeroconf.register_server()
     _LOGGER.info("Home Assistant zeroconf discovery enabled as %s", name)
 

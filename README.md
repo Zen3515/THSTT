@@ -73,8 +73,9 @@ uv run thstt \
 ```
 
 The first start downloads and loads `scb10x/typhoon-asr-realtime`; subsequent
-starts reuse the cache. The model is loaded before the server begins accepting
-connections, so an unavailable model fails clearly at startup.
+starts reuse the cache. With the default model on CUDA, THSTT also runs a
+one-second silent sample before opening its listener. This moves the initial
+decoder setup into startup so the first voice command can use a warm model.
 
 ## Server configuration: CLI, environment, and defaults
 
@@ -100,7 +101,7 @@ defaults when the server is started outside the image.
 | `--max-audio-seconds SECONDS` | `THSTT_MAX_AUDIO_SECONDS` | `60` | Maximum normalized utterance duration |
 | `--max-audio-bytes BYTES` | `THSTT_MAX_AUDIO_BYTES` | `16777216` | Maximum input PCM bytes per request |
 | `--max-event-bytes BYTES` | `THSTT_MAX_EVENT_BYTES` | `1048576` | Maximum Wyoming event/frame section size |
-| `--connection-idle-seconds SECONDS` | `THSTT_CONNECTION_IDLE_SECONDS` | `30` | Idle timeout between client events |
+| `--connection-idle-seconds SECONDS` | `THSTT_CONNECTION_IDLE_SECONDS` | `30` | Timeout for receiving an event or sending a response |
 | `--shutdown-grace-seconds SECONDS` | `THSTT_SHUTDOWN_GRACE_SECONDS` | `30` | Active-work drain period after SIGTERM |
 | `--zeroconf [NAME]` | `THSTT_ZEROCONF` | disabled | Advertise through Home Assistant mDNS; `true` uses `thstt-asr`, or set a name |
 | `--no-zeroconf` | `THSTT_ZEROCONF` | n/a | Explicitly disable mDNS, even when the environment enables it |
@@ -142,6 +143,9 @@ one `BackendRegistration` in
 The new backend then becomes selectable with `--backend`; it supplies its own
 default model, language normalization, metadata, loading, transcription, and
 metrics snapshot without adding Typhoon-specific branches to the server.
+Backends may also implement `PcmBackend.transcribe_pcm_timed` to accept
+normalized audio directly. Typhoon uses this path. File-based backends
+receive a WAV when the utterance ends.
 
 The conservative default permits one inference and **no waiting queue**. A
 second request reaching inference receives a standard Wyoming `error` with
@@ -165,9 +169,39 @@ uv run thstt --uri stdio://
 
 ## Home Assistant
 
-THSTT is an STT component, not a complete voice assistant. Pair it with Home
-Assistant's Wyoming integration, a conversation agent, and (if you want spoken
-responses) a separate TTS service such as Piper or THTTS.
+For a Thai voice assistant, add THSTT on port `10300` and THTTS on port
+`10200` as separate Wyoming services. In **Settings → Voice assistants**,
+select Thai, THSTT for speech recognition, your conversation agent, and a
+Thai THTTS voice for speech output.
+
+Assist decides when you finish speaking and sends `audio-stop`. THSTT
+returns one final transcript to the conversation agent. The agent's reply
+can stream to THTTS while more text is being generated. No direct connection
+between the two services is required during normal use.
+
+### Test both services together
+
+With both servers running locally, run this from the THSTT checkout.
+
+```sh
+uv run python scripts/wyoming_smoke.py --tts-text "สวัสดีครับ" --expect "สวัสดีครับ"
+```
+
+This check feeds THTTS audio directly to THSTT over Wyoming. It bypasses
+Home Assistant, so no device command is executed. Use `--host` and `--port`
+for THSTT and `--tts-host` and `--tts-port` for THTTS. Omit `--expect` to
+print the recognized words and require a nonempty result. Try `--wav` with
+a microphone recording instead of `--tts-text` to check recognition separately.
+Synthesized speech can sound different from a person's voice, and the
+transcript can contain spoken numbers rather than written digits.
+
+THSTT buffers normalized PCM in memory until `audio-stop` (about 1.92 MB
+for 60 seconds). It averages stereo channels and joins samples split across
+packets. A format change or a truncated final sample returns
+`stt-invalid-audio`. Empty input and digital silence produce an empty
+transcript without running the model. The default Typhoon model also returns
+an empty result if the entire recording is 16 ms or shorter, below its minimum
+input size. THSTT preserves quiet speech and pauses within longer recordings.
 
 ### Automatic discovery with Docker Compose
 
@@ -197,7 +231,8 @@ blocked, or you do not use the discovery overlay:
 4. In **Settings → Voice assistants**, create or edit an assistant and select
    the discovered THSTT service for speech-to-text.
 
-THSTT truthfully advertises one installed Thai (`th`) model. Requests for an
+THSTT advertises one installed Thai model for both `th` and `th-TH`.
+The canonical transcript language is `th`. Requests for an
 unsupported language or model receive a standard Wyoming error rather than a
 silent fallback. Zeroconf remains disabled for source and custom deployments
 unless explicitly enabled; the standard Compose deployment enables it.
@@ -278,10 +313,11 @@ THSTT_GPU_IMAGE=thstt:cu128 \
   docker compose -f compose.yaml -f compose.gpu.yaml up -d
 ```
 
-The health-check command obeys the same precedence rule as the server:
-`--host`, `--port`, and `--timeout` override `THSTT_HEALTHCHECK_HOST`,
-`THSTT_HEALTHCHECK_PORT`, and `THSTT_HEALTHCHECK_TIMEOUT`, which otherwise
-default to `127.0.0.1`, `10300`, and `5` seconds.
+The health check follows a TCP listener configured through `THSTT_URI`.
+Wildcard binds use the corresponding IPv4 or IPv6 loopback address.
+The health-check environment variables override that target, and explicit
+probe flags take precedence. If you set a custom listener with the server's
+`--uri` flag alone, set the matching health-check variables as well.
 
 ### GitHub Packages and releases
 
@@ -297,16 +333,19 @@ notes.
 | `v2026.8.1-cpu`, `latest-cpu` | CPU (explicit) | `linux/amd64`, `linux/arm64` |
 | `v2026.8.1-gpu`, `latest-gpu` | CUDA 12.8 | `linux/amd64` |
 
-Thus an unqualified version or `latest` always selects the CPU image. Use the
-explicit `-gpu` tag on an NVIDIA host. The workflow validates tag format before
-publishing, and the release is created only after both image jobs succeed.
+An unqualified version or `latest` selects the CPU image. Use the explicit
+`-gpu` tag on an NVIDIA host. After tag validation and the Python checks,
+each native runner uploads its checked image by digest. The workflow assigns
+the six tags only after all three builds pass, then creates the GitHub Release.
 
 ### Operations and metrics
 
 `--log-json`/`THSTT_LOG_JSON=true` writes one JSON object per log entry. Completion records contain
 a request ID, device, normalized audio duration, queue/inference/total time,
-and transcript character count. Failure records contain the Wyoming error code.
-They deliberately exclude PCM and transcript text at info level.
+and transcript character count. `stop_to_transcript_seconds` measures the
+interval from receiving `audio-stop` to sending the result, excluding the
+time spent speaking. Failure records contain the Wyoming error code.
+THSTT request logs omit PCM and transcript text, including in debug mode.
 
 `--metrics-uri`/`THSTT_METRICS_URI` serves Prometheus text at `/metrics`; bind it to localhost or
 another protected network. It contains connection/request counters, failure
@@ -368,11 +407,15 @@ uv run pytest
 uv build
 ```
 
-Tests use mocked NeMo/Torch components by default. Real-model tests, if added,
-are marked `integration` and are not part of the ordinary test command.
-GitHub Actions runs this locked CPU quality/build/image gate on pushes and pull
-requests. GPU model smoke tests remain a release gate for a compatible
-self-hosted NVIDIA runner or the intended deployment host.
+Branch pushes, pull requests and manual **Actions → CI → Run workflow**
+runs check the locked Python package, then build CPU images for AMD64
+and ARM64 and the CUDA 12.8 image for AMD64. These checks do not push images.
+Each build runs `thstt --version`, imports NeMo and Zeroconf, and verifies the
+PyTorch variant and Wyoming ASR metadata as the service user with networking
+disabled. The CUDA check verifies the compiled runtime without a GPU.
+
+CI does not download the model or exercise NVIDIA drivers. Before deployment,
+run `scripts/wyoming_smoke.py` against the service on the target hardware.
 
 ## Limitations
 

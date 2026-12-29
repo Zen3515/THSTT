@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -40,7 +41,7 @@ _METADATA = BackendMetadata(
     attribution_name="SCB 10X",
     attribution_url="https://github.com/scb-10x/typhoon-asr",
     model_attribution_url="https://huggingface.co/scb10x/typhoon-asr-realtime",
-    languages=("th",),
+    languages=("th", "th-TH"),
 )
 
 
@@ -75,7 +76,6 @@ class TyphoonBackend:
         self._resolved_device: str | None = None
         self._load_lock = asyncio.Lock()
         self._inference_semaphore = asyncio.Semaphore(max_concurrent_transcriptions)
-        self._admission_lock = asyncio.Lock()
         self._pending_transcriptions = 0
         self._active_transcriptions = 0
         self._model_load_seconds = 0.0
@@ -124,36 +124,59 @@ class TyphoonBackend:
         }
 
     async def transcribe_timed(self, wav_path: Path) -> TranscriptionResult:
+        """Keep file-based callers on the same admission queue."""
+        return await self._transcribe_timed(wav_path)
+
+    async def transcribe_pcm_timed(self, pcm: bytearray) -> TranscriptionResult:
+        """Accept the handler's complete 16 kHz utterance without a WAV file."""
+        # The default model's 512-point STFT uses 256 samples of reflection
+        # padding. An entire utterance of <= 16 ms cannot form its first frame.
+        if self.model_id == DEFAULT_MODEL and len(pcm) <= 256 * 2:
+            return TranscriptionResult("", 0.0, 0.0)
+        return await self._transcribe_timed(pcm)
+
+    async def _transcribe_timed(self, audio: Path | bytearray) -> TranscriptionResult:
         """Transcribe with bounded admission and operator-useful timing data."""
 
         await self.load()
-        await self._admit_transcription()
+        # Admission and release run on the event loop without intervening awaits.
+        maximum = self.max_concurrent_transcriptions + self.max_queued_transcriptions
+        if self._pending_transcriptions >= maximum:
+            raise TyphoonOverloadedError("Typhoon inference queue is full; retry later")
+        self._pending_transcriptions += 1
         queued_at = time.monotonic()
-        acquired = False
         try:
-            try:
-                await asyncio.wait_for(
-                    self._inference_semaphore.acquire(), timeout=self.max_queue_seconds
-                )
-                acquired = True
-                self._active_transcriptions += 1
-            except TimeoutError as err:
-                raise TyphoonQueueTimeoutError(
-                    "Timed out waiting for Typhoon inference capacity"
-                ) from err
-
-            inference_started = time.monotonic()
-            text = await asyncio.to_thread(self._transcribe_sync, wav_path)
-            return TranscriptionResult(
-                text=text,
-                queue_seconds=inference_started - queued_at,
-                inference_seconds=time.monotonic() - inference_started,
+            await asyncio.wait_for(
+                self._inference_semaphore.acquire(), timeout=self.max_queue_seconds
             )
-        finally:
-            if acquired:
-                self._active_transcriptions -= 1
-                self._inference_semaphore.release()
-            await self._release_transcription()
+        except asyncio.TimeoutError as err:
+            self._pending_transcriptions -= 1
+            raise TyphoonQueueTimeoutError(
+                "Timed out waiting for Typhoon inference capacity"
+            ) from err
+        except asyncio.CancelledError:
+            self._pending_transcriptions -= 1
+            raise
+
+        # Cancelling a Wyoming request cannot stop a running native decoder.
+        # Its worker owns the slot until the actual inference finishes.
+        inference_started = time.monotonic()
+        self._active_transcriptions += 1
+        worker = asyncio.create_task(asyncio.to_thread(self._transcribe_sync, audio))
+        worker.add_done_callback(self._inference_finished)
+        text = await asyncio.shield(worker)
+        return TranscriptionResult(
+            text=text,
+            queue_seconds=inference_started - queued_at,
+            inference_seconds=time.monotonic() - inference_started,
+        )
+
+    def _inference_finished(self, worker: asyncio.Task[str]) -> None:
+        self._active_transcriptions -= 1
+        self._pending_transcriptions -= 1
+        self._inference_semaphore.release()
+        if not worker.cancelled():
+            worker.exception()  # Observe failures even if the caller disconnected.
 
     def normalize_language(self, language: str | None) -> str | None:
         """Typhoon accepts unspecified Thai, ``th``, and ``th-TH`` requests."""
@@ -161,23 +184,8 @@ class TyphoonBackend:
         if language is None or not language.strip():
             return "th"
 
-        normalized = language.lower().replace("_", "-")
+        normalized = language.strip().lower().replace("_", "-")
         return "th" if normalized in {"th", "th-th"} else None
-
-    async def _admit_transcription(self) -> None:
-        maximum_pending = (
-            self.max_concurrent_transcriptions + self.max_queued_transcriptions
-        )
-        async with self._admission_lock:
-            if self._pending_transcriptions >= maximum_pending:
-                raise TyphoonOverloadedError(
-                    "Typhoon inference queue is full; retry later"
-                )
-            self._pending_transcriptions += 1
-
-    async def _release_transcription(self) -> None:
-        async with self._admission_lock:
-            self._pending_transcriptions -= 1
 
     def _dependencies(self) -> tuple[Any, Any]:
         try:
@@ -213,6 +221,14 @@ class TyphoonBackend:
                 f"Typhoon model '{self.model_id}' did not return a model instance"
             )
 
+        if device == "cuda" and self.model_id == DEFAULT_MODEL:
+            # The first CUDA decode initializes kernels lazily. Pay that cost
+            # before advertising readiness, using one second of local silence.
+            try:
+                model.transcribe(audio=[torch.zeros(16_000)], verbose=False)
+            except Exception as err:
+                raise TyphoonModelError("Typhoon CUDA warm-up failed") from err
+
         return model
 
     def _resolve_device(self, torch: Any) -> str:
@@ -246,12 +262,20 @@ class TyphoonBackend:
         os.environ.setdefault("HF_HOME", str(cache_dir / "huggingface"))
         return cache_dir
 
-    def _transcribe_sync(self, wav_path: Path) -> str:
+    def _transcribe_sync(self, audio: Path | bytearray) -> str:
         if self._model is None:
             raise TyphoonModelError("Typhoon model was not loaded")
 
         try:
-            result = self._model.transcribe(audio=[str(wav_path)])
+            if isinstance(audio, bytearray):
+                # NeMo accepts CPU tensors directly. Match the WAV reader's
+                # signed int16 to float32 scaling before any device transfer.
+                torch = self._torch
+                samples = torch.frombuffer(audio, dtype=torch.int16)
+                signal = samples.float().mul_(1.0 / 32768)
+                result = self._model.transcribe(audio=[signal], verbose=False)
+            else:
+                result = self._model.transcribe(audio=[str(audio)])
         except Exception as err:
             raise TyphoonModelError(f"Typhoon transcription failed: {err}") from err
 
@@ -274,4 +298,9 @@ def _transcript_text(result: Any) -> str:
         value = value[0]
     if hasattr(value, "text"):
         value = value.text
-    return "" if value is None else str(value).strip()
+    if value is None:
+        return ""
+    # NeMo can spell Sara Am as two code points around a tone mark. NFC
+    # leaves these distinct, which breaks literal matches for Thai room names.
+    text = str(value).replace("\u200b", "").replace("\ufeff", "").strip()
+    return re.sub(r"\u0e4d([\u0e48-\u0e4b]?)\u0e32", r"\1ำ", text)

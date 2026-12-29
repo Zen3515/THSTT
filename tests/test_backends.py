@@ -26,8 +26,10 @@ def test_typhoon_is_registered_as_a_backend_mode():
     assert backend.model_id == "test-model"
     assert backend.metadata.backend_id == "typhoon"
     assert backend.metadata.program_name == "THSTT"
+    assert backend.metadata.languages == ("th", "th-TH")
     assert "Typhoon ASR" in backend.metadata.program_description
     assert backend.normalize_language("th-TH") == "th"
+    assert backend.normalize_language(" TH_th ") == "th"
     assert backend.normalize_language("en") is None
 
 
