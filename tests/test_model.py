@@ -122,6 +122,73 @@ async def test_cuda_requires_an_available_device(tmp_path):
         await adapter.load()
 
 
+@pytest.mark.parametrize("file_fails", [False, True])
+async def test_direct_pcm_restores_eval_after_file_transcription(tmp_path, file_fails):
+    torch = pytest.importorskip("torch")
+    features = SimpleNamespace(dither=1e-5, pad_to=16)
+    decoded = []
+
+    def decode(encoded, lengths, *, return_hypotheses):
+        assert return_hypotheses is False
+        decoded.append((encoded.shape, lengths.tolist()))
+        return [" สวัสดี "]
+
+    class Model:
+        device = "cpu"
+        training = True
+        preprocessor = SimpleNamespace(featurizer=features)
+        decoding = SimpleNamespace(rnnt_decoder_predictions_tensor=decode)
+
+        def eval(self):
+            self.training = False
+
+        def forward(self, *, input_signal, input_signal_length):
+            assert torch.is_inference_mode_enabled()
+            assert not self.training and features.dither == features.pad_to == 0
+            assert input_signal[0, 0].item() == -1
+            assert input_signal_length.dtype == torch.long
+            return input_signal, input_signal_length
+
+        def transcribe(self, *, audio):
+            self.training = True
+            features.dither, features.pad_to = 1e-5, 16
+            if file_fails:
+                raise ValueError("failed")
+            return ["file"]
+
+    class AsrModel(FakeAsrModel):
+        model = Model()
+
+    backend = TyphoonBackend(device="cpu")
+    backend._dependencies = lambda: (torch, AsrModel)
+    pcm = bytearray(b"\x00\x80" * 801)
+    assert (await backend.transcribe_pcm_timed(pcm)).text == "สวัสดี"
+    path = tmp_path / "test.wav"
+    if file_fails:
+        with pytest.raises(TyphoonModelError):
+            await backend.transcribe_timed(path)
+    else:
+        assert (await backend.transcribe_timed(path)).text == "file"
+    assert (await backend.transcribe_pcm_timed(pcm)).text == "สวัสดี"
+    assert decoded == [((1, 801), [801])] * 2
+
+
+@pytest.mark.parametrize(
+    "options", [{"model_id": "custom"}, {"max_concurrent_transcriptions": 2}]
+)
+async def test_keep_generic_decoder_for_custom_and_concurrent_models(options):
+    class AsrModel(FakeAsrModel):
+        model = SimpleNamespace(
+            preprocessor=SimpleNamespace(featurizer=SimpleNamespace()),
+            decoding=SimpleNamespace(rnnt_decoder_predictions_tensor=lambda: None),
+        )
+
+    backend = TyphoonBackend(device="cpu", **options)
+    backend._dependencies = lambda: (FakeTorch(False), AsrModel)
+    await backend.load()
+    assert not backend._direct_pcm
+
+
 async def test_cuda_model_warms_up_once_before_becoming_ready(tmp_path):
     warmups = []
 

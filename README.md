@@ -77,6 +77,12 @@ starts reuse the cache. With the default model on CUDA, THSTT also runs a
 one-second silent sample before opening its listener. This moves the initial
 decoder setup into startup so the first voice command can use a warm model.
 
+With the default model and one active transcription, THSTT passes each
+complete PCM utterance directly to the NeMo encoder and RNNT decoder. This
+avoids creating a data loader for every command. Custom models, file input
+and configurations with multiple active transcriptions use NeMo's standard
+`transcribe()` path. Both paths wait for `audio-stop`.
+
 ## Server configuration: CLI, environment, and defaults
 
 Every server setting is resolved in this order: **CLI argument → environment

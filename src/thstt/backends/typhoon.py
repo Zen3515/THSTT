@@ -80,6 +80,7 @@ class TyphoonBackend:
         self._active_transcriptions = 0
         self._model_load_seconds = 0.0
         self._torch: Any | None = None
+        self._direct_pcm = False
 
     @property
     def metadata(self) -> BackendMetadata:
@@ -221,15 +222,55 @@ class TyphoonBackend:
                 f"Typhoon model '{self.model_id}' did not return a model instance"
             )
 
+        # The pinned Typhoon RNNT accepts a batch of one directly. Keep the
+        # generic NeMo path for custom models and concurrent model access.
+        decoder = getattr(model, "decoding", None)
+        preprocessor = getattr(model, "preprocessor", None)
+        self._direct_pcm = (
+            self.model_id == DEFAULT_MODEL
+            and self.max_concurrent_transcriptions == 1
+            and callable(getattr(decoder, "rnnt_decoder_predictions_tensor", None))
+            and hasattr(preprocessor, "featurizer")
+        )
+        if self._direct_pcm:
+            self._prepare_pcm(model)
+
         if device == "cuda" and self.model_id == DEFAULT_MODEL:
             # The first CUDA decode initializes kernels lazily. Pay that cost
             # before advertising readiness, using one second of local silence.
             try:
-                model.transcribe(audio=[torch.zeros(16_000)], verbose=False)
+                silence = torch.zeros(16_000)
+                if self._direct_pcm:
+                    self._decode_pcm(model, silence)
+                else:
+                    model.transcribe(audio=[silence], verbose=False)
             except Exception as err:
                 raise TyphoonModelError("Typhoon CUDA warm-up failed") from err
 
         return model
+
+    @staticmethod
+    def _prepare_pcm(model: Any) -> None:
+        # Match NeMo's transcribe() setup without toggling training mode,
+        # creating a temporary directory and building a DataLoader per turn.
+        model.eval()
+        features = model.preprocessor.featurizer
+        features.dither = 0.0
+        features.pad_to = 0
+
+    def _decode_pcm(self, model: Any, signal: Any) -> Any:
+        torch = self._torch
+        with torch.inference_mode():
+            batch = signal.unsqueeze(0).to(model.device)
+            lengths = torch.tensor(
+                [signal.numel()], device=model.device, dtype=torch.long
+            )
+            encoded, encoded_lengths = model.forward(
+                input_signal=batch, input_signal_length=lengths
+            )
+            return model.decoding.rnnt_decoder_predictions_tensor(
+                encoded, encoded_lengths, return_hypotheses=False
+            )
 
     def _resolve_device(self, torch: Any) -> str:
         cuda_available = bool(torch.cuda.is_available())
@@ -273,9 +314,18 @@ class TyphoonBackend:
                 torch = self._torch
                 samples = torch.frombuffer(audio, dtype=torch.int16)
                 signal = samples.float().mul_(1.0 / 32768)
-                result = self._model.transcribe(audio=[signal], verbose=False)
+                if self._direct_pcm:
+                    result = self._decode_pcm(self._model, signal)
+                else:
+                    result = self._model.transcribe(audio=[signal], verbose=False)
             else:
-                result = self._model.transcribe(audio=[str(audio)])
+                try:
+                    result = self._model.transcribe(audio=[str(audio)])
+                finally:
+                    # NeMo unfreezes the encoder after file transcription,
+                    # re-enabling dropout even if the parent was in eval mode.
+                    if self._direct_pcm:
+                        self._prepare_pcm(self._model)
         except Exception as err:
             raise TyphoonModelError(f"Typhoon transcription failed: {err}") from err
 
